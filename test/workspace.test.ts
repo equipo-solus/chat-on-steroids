@@ -15,6 +15,7 @@ import { emptyEvidence, runInCallContext, type CallContext } from '../src/main/m
 import {
   executionPrincipal,
   execOwner,
+  execSessionOwner,
   execOwnershipFailure,
   noteExecOwner,
   onBackgroundExecChange,
@@ -165,11 +166,70 @@ describe('live process ownership across chat replacement', () => {
       messageId: 'msg-request', tool: 'write_stdin', observedAt: Date.now()
     })).toBe('stored');
     expect(execOwner(104)).toBe('session-request');
+    expect(execSessionOwner(104)).toBe('session-request');
     expect(changed).toHaveBeenCalledTimes(1);
     expect(executionPrincipal('wfr_exec_request', null)).toBe('session-request');
     expect(execOwnershipFailure(104, 'session-request')).toBeNull();
     expect(execOwnershipFailure(104, 'session-other')).toBe('different-owner');
     unsubscribe();
+  });
+
+  it('keeps terminal custody stable across request ids in the same provider session', () => {
+    const key = 'a'.repeat(64);
+    const first = executionPrincipal('wfr_provider_exec_first', null, key);
+    expect(first).toBe(`provider:${key}`);
+    noteExecOwner(108, first);
+
+    const later = executionPrincipal('wfr_provider_exec_later', null, key);
+    expect(later).toBe(first);
+    expect(execOwnershipFailure(108, later)).toBeNull();
+    expect(execSessionOwner(108)).toBeNull();
+    expect(execOwnershipFailure(108, executionPrincipal('wfr_provider_exec_other', null, 'b'.repeat(64))))
+      .toBe('different-owner');
+  });
+
+  it('promotes provider terminal custody only after native proof anchors the same session', async () => {
+    const key = 'c'.repeat(64);
+    expect(await observeProviderSessionRequest('wfr_provider_exec_anchor', key)).toBe('unbound');
+    const temporary = executionPrincipal('wfr_provider_exec_anchor', null, key);
+    expect(temporary).toBe(`provider:${key}`);
+    noteExecOwner(109, temporary);
+    expect(execSessionOwner(109)).toBeNull();
+
+    expect(observeRequestCorrelation({
+      requestId: 'wfr_provider_exec_anchor', conversationId: 'conv-provider-exec',
+      sessionId: 'session-provider-exec', messageId: 'msg-provider-exec',
+      tool: 'exec_command', observedAt: Date.now()
+    })).toBe('stored');
+
+    expect(execOwner(109)).toBe('session-provider-exec');
+    expect(execSessionOwner(109)).toBe('session-provider-exec');
+    expect(executionPrincipal('wfr_provider_exec_next', null, key)).toBe('session-provider-exec');
+    expect(execOwnershipFailure(109, executionPrincipal('wfr_provider_exec_next', null, key))).toBeNull();
+  });
+
+  it('fails closed when a provider key becomes contradictory across native sessions', async () => {
+    const key = 'd'.repeat(64);
+    expect(await observeProviderSessionRequest('wfr_provider_conflict_a', key)).toBe('unbound');
+    noteExecOwner(110, executionPrincipal('wfr_provider_conflict_a', null, key));
+    expect(observeRequestCorrelation({
+      requestId: 'wfr_provider_conflict_a', conversationId: 'conv-provider-a',
+      sessionId: 'session-provider-a', messageId: 'msg-provider-a',
+      tool: 'exec_command', observedAt: Date.now()
+    })).toBe('stored');
+    expect(execOwner(110)).toBe('session-provider-a');
+
+    expect(observeRequestCorrelation({
+      requestId: 'wfr_provider_conflict_b', conversationId: 'conv-provider-b',
+      sessionId: 'session-provider-b', messageId: 'msg-provider-b',
+      tool: 'exec_command', observedAt: Date.now(), providerSessionKeys: [key]
+    })).toBe('stored');
+
+    const unresolved = executionPrincipal('wfr_provider_conflict_next', null, key);
+    expect(unresolved).toBe('request:wfr_provider_conflict_next');
+    expect(execOwnershipFailure(110, unresolved)).toBe('unidentified');
+    expect(execOwnershipFailure(110, executionPrincipal('wfr_provider_conflict_b', null, key)))
+      .toBe('different-owner');
   });
 
   it('keeps an unresolved request out of a process it did not open, then admits it after exact proof', () => {

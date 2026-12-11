@@ -203,7 +203,8 @@ const META_CAPABILITIES = 'io.modelcontextprotocol/clientCapabilities';
 async function modern(
   method: string,
   params: Record<string, unknown> = {},
-  extraHeaders: Record<string, string> = {}
+  extraHeaders: Record<string, string> = {},
+  providerMetadata?: { session: string; subject: string }
 ): Promise<any> {
   const body = {
     jsonrpc: '2.0',
@@ -213,7 +214,11 @@ async function modern(
       ...params,
       _meta: {
         [META_VERSION]: PROTOCOL_2026,
-        [META_CAPABILITIES]: {}
+        [META_CAPABILITIES]: {},
+        ...(providerMetadata ? {
+          'openai/session': providerMetadata.session,
+          'openai/subject': providerMetadata.subject
+        } : {})
       }
     }
   };
@@ -4271,6 +4276,23 @@ describe('exec sessions belong to the chat that opened them', () => {
       requestId ? { 'x-request-id': `${requestId}/att1` } : {}
     );
 
+  const asProviderChat = (
+    requestId: string,
+    providerSession: string,
+    subject: string,
+    name: string,
+    args: Record<string, unknown>
+  ) => modern(
+    'tools/call',
+    { name, arguments: args },
+    {
+      'x-request-id': `${requestId}/att1`,
+      'x-openai-session': providerSession,
+      'x-openai-subject': subject
+    },
+    { session: providerSession, subject }
+  );
+
   it('notes the served request id for its surface', async () => {
     const spy = vi.spyOn(identity, 'noteServedRequest');
     expect(prove('wfr_identity_served', 'conv-identity')).toBe('stored');
@@ -4656,6 +4678,56 @@ describe('exec sessions belong to the chat that opened them', () => {
     const directRead = await asChat('wfr_background_owner', 'write_stdin', { session_id: completedId, chars: '' });
     expect(failed(directRead), textOf(directRead)).toBe(false);
     expect(textOf(directRead)).toContain('direct-result');
+  });
+
+  it('delivers completed output across distinct requests from the same provider session', async () => {
+    const providerSession = 'provider-terminal-session-a';
+    const subject = 'provider-terminal-subject';
+    const otherSession = 'provider-terminal-session-b';
+
+    try {
+      const started = await asProviderChat('wfr_provider_terminal_launch', providerSession, subject, 'exec_command', {
+        cmd: IS_WINDOWS
+          ? "Start-Sleep -Milliseconds 650; Write-Output 'provider-terminal-output'; exit 0"
+          : "sleep 0.65; printf '%s\\n' provider-terminal-output; exit 0",
+        workdir: '/workspace',
+        yield_time_ms: 250
+      });
+      expect(failed(started), textOf(started)).toBe(false);
+      const sessionId = Number(textOf(started).match(/Process running with session ID (\d+)/)?.[1]);
+      expect(Number.isInteger(sessionId), textOf(started)).toBe(true);
+
+      await vi.waitFor(() => expect(unifiedExecManager.exitedUnread(new Set([sessionId]))).toHaveLength(1), {
+        timeout: 5_000,
+        interval: 20
+      });
+
+      const stranger = await asProviderChat('wfr_provider_terminal_stranger', otherSession, subject, 'write_stdin', {
+        session_id: sessionId,
+        chars: ''
+      });
+      expect(failed(stranger)).toBe(true);
+      expect(textOf(stranger)).toContain('EXEC_SESSION_OWNER_MISMATCH');
+      expect(textOf(stranger)).not.toContain('provider-terminal-output');
+
+      const delivered = await asProviderChat('wfr_provider_terminal_read', providerSession, subject, 'read', {
+        paths: ['src/app.ts']
+      });
+      expect(failed(delivered), textOf(delivered)).toBe(false);
+      expect(textOf(delivered)).toContain(`Background session ${sessionId} completed`);
+      expect(textOf(delivered)).toContain('provider-terminal-output');
+
+      const reread = await asProviderChat('wfr_provider_terminal_poll', providerSession, subject, 'write_stdin', {
+        session_id: sessionId,
+        chars: ''
+      });
+      expect(failed(reread), textOf(reread)).toBe(false);
+      expect(textOf(reread)).toContain(`Completed session ID: ${sessionId}`);
+      expect(textOf(reread)).toContain('provider-terminal-output');
+    } finally {
+      await unifiedExecManager.terminateAllProcesses();
+      resetExecOwnershipForTests();
+    }
   });
 
   it('reoffers completed output after the real HTTP connection closes before publication', async () => {

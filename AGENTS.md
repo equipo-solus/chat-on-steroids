@@ -816,7 +816,10 @@ upgrade or relocate provenance and assets. The derived `providerSessionToolCalls
 which sessions need that repair. History migration never promotes these calls to native proof.
 Separately, the `agents` broker accepts the validated scoped key itself as a provider-session
 principal when no page proof exists (ChatGPT Desktop has no page): see the broker section below.
-It never becomes a `conversationId`, transcript proof or Trust/Block subject.
+Terminal process custody uses the same validated key as an opaque, temporary provider principal
+before page proof; this does not bind a conversation or session. Only exact native proof may
+promote that terminal principal to its durable local session. It never becomes a `conversationId`,
+transcript proof or Trust/Block subject.
 Known native requests reusing an already learned key skip the provider-admission queue without
 new writes. New bindings and derived owners stay serialized behind their durable commit;
 another chat's slow write cannot delay the known native path. Provider-session admission is
@@ -1612,15 +1615,25 @@ how empty input nor how a finished process is treated.
 The connector instructions follow the same rule (#1755): they say what is enabled and what a ChatGPT
 message means, never how to treat blocks, approvals or ChatGPT's own messages (`test/mcp-user-instructions.test.ts`).
 
-The owner is the **durable local session principal**, or `request:<id>` while permitted work
-awaits correlation. Only that request can initially continue its process. Exact proof makes
-the request principal equivalent to its durable session, so A→B compaction lets B continue
-A's live terminal and receive its retained output without rerunning a command.
-Another session/worker cannot poll or write it. Anonymous process custody is non-adoptable.
-Refusals distinguish unavailable ids, anonymous launch custody, missing caller proof and a
-different owning session. Only missing caller proof invites retry after identity recovery and
-participates in the existing recovered-identity notice. No refusal proves a command should be
-replayed or implies Read-only mode; unavailable ids require checking original launch/output.
+The owner is the **durable local session principal** once proven. Before page proof, a valid,
+non-conflicting `providerSessionKey` is an opaque `provider:<hash>` principal shared across requests
+in that provider session; if unavailable or contradictory, custody falls back to `request:<id>`.
+The provider key is scoped by Setup profile, surface, subject and session; it is never a
+conversation or transcript id. Only exact native correlation may promote a provider/request
+principal to the proven local session. Thus successive MCP requests from one provider session can
+continue a process and receive retained output without treating request ids as persistent identity;
+A→B compaction still uses the durable session and old provider keys never become the successor's
+identity. Another session/worker cannot poll or write it. Anonymous process custody is non-adoptable.
+Refusals distinguish unavailable ids, anonymous launch custody, missing caller proof, contradictory
+provider identity and a different owning session. Only missing caller proof invites retry after
+identity recovery and participates in the existing recovered-identity notice. No refusal proves a
+command should be replayed or implies Read-only mode; unavailable ids require checking original
+launch/output.
+
+`runtime-gc.ts` must use only `execSessionOwner`, which returns a validated durable local session or
+null. Unresolved request/provider principals are not GC candidates; they remain owned for terminal
+delivery. Each process record is isolated so one invalid/stale session cannot abort the sweep for
+later processes.
 
 A yielded command records a launch acknowledgement, not a permanent claim that the child is
 running. For an exactly attributed launch, the process instance's exit promise revises that
@@ -7175,7 +7188,7 @@ the whole run replaying one long workflow; avoid optimizing speculative edge cas
 | Symptom / boundary | Open first | Nearest `test/*.test.ts` families |
 | --- | --- | --- |
 | Wrong chat, Unattributed, false tool failure | kernel → correlation → recorder | `mcp`, `correlation`, `attribution-repair`, `call-context`, `mcp-inflight` |
-| Wrong path/project or cross-worker terminal | sandbox/workspace/projects → kernel/ownership | `sandbox`, `projects`, `kernel-project-workspace`, `workspace`, `swarm`, `codex-runtime-parity` |
+| Wrong path/project or cross-worker terminal | sandbox/workspace/projects → kernel/ownership | `sandbox`, `projects`, `kernel-project-workspace`, `workspace`, `mcp`, `runtime-gc`, `unified-exec`, `swarm`, `codex-runtime-parity` |
 | Missing/duplicate input, attachments or checkpoints | input → bridge → DOM/receipts | `session-input*`, `input-delivery-integration`, `finish-input-integration`, `task-request`, `chatgpt-dom-input` |
 | Worker family/slot/inbox/revival | agents → bridge → background | `agents`, `kernel-run-inbox`, `agent-communication`, `swarm`, `extension` |
 | Unexpected tab/reload/model/refresh | operation owner → browser election → native observation | `bridge*`, `browser*`, `extension`, `content-script`, `model-*`, `plugin-refresh*` |

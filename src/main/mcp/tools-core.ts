@@ -253,10 +253,10 @@ function execChildEnvironment(): NodeJS.ProcessEnv {
   return applyUnifiedExecEnv(env);
 }
 
-/** One stable owner for the running model turn, upgraded lazily when page proof arrives. */
+/** One stable owner for terminal custody, upgraded lazily when exact page proof arrives. */
 function execPrincipal(): string | null {
   const caller = currentCaller();
-  return executionPrincipal(caller.requestId, caller.sessionId ?? null);
+  return executionPrincipal(caller.requestId, caller.sessionId ?? null, caller.providerSessionKey ?? null);
 }
 
 /**
@@ -1018,8 +1018,8 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
               env: execChildEnvironment(),
               tty: input.tty ?? DEFAULT_TTY
             });
-            // Which exact session or temporary request principal may later write to this
-            // process id. Request custody upgrades lazily when exact correlation arrives.
+            // Which exact session or temporary provider/request principal may later write to this
+            // process id. Temporary custody upgrades lazily when exact correlation arrives.
             noteExecOwner(output.processId ?? output.completedSessionId ?? null, owner);
             const responseText = execCommandResponseText(output);
             // A search that found nothing exits 1 and has not failed. Recording it as an
@@ -1130,8 +1130,8 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
       async (input) =>
         reg.guarded('command', 'write_stdin', async () => {
           // The ownership registry decides both admission and the reason for refusal.
-          // A request-scoped caller can continue a process it opened before proof. Another
-          // request must wait for exact correlation; a numeric process id is not custody.
+          // The same provider-scoped caller can continue across request ids before page proof;
+          // otherwise request custody waits for exact correlation. A numeric id is not custody.
           let asking = execPrincipal();
           let denied = execOwnershipFailure(input.session_id, asking);
           if (denied === 'unidentified') {

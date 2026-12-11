@@ -4,6 +4,7 @@ import { unifiedExecManager } from './codex/manager.js';
 import {
   backgroundExecObligations,
   execOwner,
+  execSessionOwner,
   forgetExecOwner,
   noteExecOwner
 } from './codex/ownership.js';
@@ -37,6 +38,7 @@ export interface AgentRuntimeGcDependencies {
   enabled(): boolean;
   listProcesses(): BackgroundTerminalInfo[];
   execOwner(processId: number): string | null;
+  execSessionOwner(processId: number): string | null;
   getSession(sessionId: string): Promise<SessionIdentity | null>;
   agentInfo(conversationId: string): AgentInfo | null;
   runningToolCalls(conversationId: string): number;
@@ -65,6 +67,7 @@ const defaultDependencies: AgentRuntimeGcDependencies = {
   enabled: () => getConfig().multiAgent.endSleepingWorkerProcesses === true,
   listProcesses: () => unifiedExecManager.listProcesses(),
   execOwner,
+  execSessionOwner,
   getSession,
   agentInfo: agentInfoForOwnedConversation,
   runningToolCalls,
@@ -161,75 +164,85 @@ export async function sweepAgentRuntimeGc(
 
   for (const runtime of dependencies.listProcesses()) {
     summary.checked += 1;
-    const sessionId = dependencies.execOwner(runtime.processId);
-    if (!sessionId) {
-      summary.unowned += 1;
-      continue;
-    }
-
-    const firstSession = await dependencies.getSession(sessionId);
-    const conversationId = firstSession?.conversationId ?? null;
-    if (!conversationId) {
-      summary.ineligible += 1;
-      continue;
-    }
-    const proof = workerProof(dependencies.agentInfo(conversationId), conversationId, cutoff);
-    if (!proof) {
-      summary.ineligible += 1;
-      continue;
-    }
-    if (dependencies.runningToolCalls(conversationId) > 0) {
-      summary.busy += 1;
-      continue;
-    }
-
-    const currentSession = await dependencies.getSession(sessionId);
-    if (!currentSession || currentSession.conversationId !== conversationId) {
-      summary.changed += 1;
-      continue;
-    }
-    if (!sameProof(workerProof(dependencies.agentInfo(conversationId), conversationId, cutoff), proof)) {
-      summary.changed += 1;
-      continue;
-    }
-    if (dependencies.runningToolCalls(conversationId) > 0) {
-      summary.busy += 1;
-      continue;
-    }
-
-    const currentState = dependencies.backgroundState(sessionId);
-    if (currentState.exitedUnread.some((row) => row.processId === runtime.processId)) {
-      summary.completed += 1;
-      continue;
-    }
-    if (!currentState.running.includes(runtime.processId)) {
-      summary.missing += 1;
-      continue;
-    }
-    if (dependencies.execOwner(runtime.processId) !== sessionId) {
-      summary.changed += 1;
-      continue;
-    }
-
-    summary.eligible += 1;
-    // Synchronous ownership removal is the destructive claim. A later write_stdin fails closed
-    // before async process termination can yield.
-    dependencies.forgetExecOwner(runtime.processId);
     try {
-      if (!(await dependencies.terminateProcess(runtime.processId))) {
-        restoreClaimIfNeeded(dependencies, runtime.processId, sessionId);
+      // Only a durable local session may enter the session-store boundary. Request/provider
+      // principals without exact native proof remain owned, but are not GC candidates.
+      const principal = dependencies.execOwner(runtime.processId);
+      const sessionId = dependencies.execSessionOwner(runtime.processId);
+      if (!principal || !sessionId) {
+        summary.unowned += 1;
+        continue;
+      }
+
+      const firstSession = await dependencies.getSession(sessionId);
+      const conversationId = firstSession?.conversationId ?? null;
+      if (!conversationId) {
+        summary.ineligible += 1;
+        continue;
+      }
+      const proof = workerProof(dependencies.agentInfo(conversationId), conversationId, cutoff);
+      if (!proof) {
+        summary.ineligible += 1;
+        continue;
+      }
+      if (dependencies.runningToolCalls(conversationId) > 0) {
+        summary.busy += 1;
+        continue;
+      }
+
+      const currentSession = await dependencies.getSession(sessionId);
+      if (!currentSession || currentSession.conversationId !== conversationId) {
+        summary.changed += 1;
+        continue;
+      }
+      if (!sameProof(workerProof(dependencies.agentInfo(conversationId), conversationId, cutoff), proof)) {
+        summary.changed += 1;
+        continue;
+      }
+      if (dependencies.runningToolCalls(conversationId) > 0) {
+        summary.busy += 1;
+        continue;
+      }
+
+      const currentState = dependencies.backgroundState(sessionId);
+      if (currentState.exitedUnread.some((row) => row.processId === runtime.processId)) {
+        summary.completed += 1;
+        continue;
+      }
+      if (!currentState.running.includes(runtime.processId)) {
         summary.missing += 1;
         continue;
       }
-    } catch {
-      restoreClaimIfNeeded(dependencies, runtime.processId, sessionId);
+      if (dependencies.execOwner(runtime.processId) !== principal ||
+          dependencies.execSessionOwner(runtime.processId) !== sessionId) {
+        summary.changed += 1;
+        continue;
+      }
+
+      summary.eligible += 1;
+      // Synchronous ownership removal is the destructive claim. A later write_stdin fails closed
+      // before async process termination can yield.
+      dependencies.forgetExecOwner(runtime.processId);
+      try {
+        if (!(await dependencies.terminateProcess(runtime.processId))) {
+          restoreClaimIfNeeded(dependencies, runtime.processId, sessionId);
+          summary.missing += 1;
+          continue;
+        }
+      } catch {
+        restoreClaimIfNeeded(dependencies, runtime.processId, sessionId);
+        summary.failed += 1;
+        continue;
+      }
+      summary.terminated += 1;
+      const audit = fillNote(APP_NOTES.workerProcessEnded, [proof.agentId, String(runtime.processId)]);
+      dependencies.logInfo(`agent runtime GC: ${audit}`);
+      await dependencies.recordNote(sessionId, audit, undefined, { key: APP_NOTES.workerProcessEnded, args: [proof.agentId, String(runtime.processId)] }).catch(() => undefined);
+    } catch (error) {
+      // One stale/corrupt session record must not abort cleanup for every later process.
       summary.failed += 1;
-      continue;
+      logWarn(`agent runtime GC skipped process ${runtime.processId}: ${error instanceof Error ? error.message : String(error)}`);
     }
-    summary.terminated += 1;
-    const audit = fillNote(APP_NOTES.workerProcessEnded, [proof.agentId, String(runtime.processId)]);
-    dependencies.logInfo(`agent runtime GC: ${audit}`);
-    await dependencies.recordNote(sessionId, audit, undefined, { key: APP_NOTES.workerProcessEnded, args: [proof.agentId, String(runtime.processId)] }).catch(() => undefined);
   }
 
   return summary;

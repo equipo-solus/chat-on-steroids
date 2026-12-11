@@ -1,5 +1,5 @@
 /**
- * Which durable local session owns a live `exec_command` process.
+ * Which exact caller principal owns a live `exec_command` process.
  *
  * Codex never needs this. It hangs `UnifiedExecProcessManager` off `session.services`, so a
  * session cannot even name another session's process: the manager it reaches is a
@@ -7,14 +7,17 @@
  * one manager, so the same session ids are in scope everywhere, and `write_stdin(session_id)`
  * on a numeric id from another chat would otherwise reach that chat's shell.
  *
- * This is an authorization boundary. A proven owner can only be continued by that same durable
- * session, whose frontend attachment may legitimately change from A to B during Compact & Resume.
- * Legacy/single-chat calls that carry no request identity are kept in a separate
- * anonymous bucket so existing terminal semantics still work, but a later proven chat cannot
- * adopt such a session and an anonymous call cannot touch a proven-owned session.
+ * This is an authorization boundary. Once proven, a process belongs to one durable local session,
+ * whose frontend attachment may legitimately change from A to B during Compact & Resume. Before
+ * page proof, a validated provider-session key may act as an opaque principal across that
+ * provider session's successive requests; without one, custody is limited to the exact request.
+ * Native correlation promotes either temporary principal to the durable local session.
+ * Legacy/single-chat calls that carry no request identity or provider key remain in a separate
+ * anonymous bucket; a later proven chat cannot adopt that session and an anonymous call cannot
+ * touch a proven-owned session.
  */
 
-import { onRequestCorrelation, requestCorrelation, type RequestCorrelation } from '../session/correlation.js';
+import { onRequestCorrelation, providerSessionConflicting, providerSessionOwner, requestCorrelation, type RequestCorrelation } from '../session/correlation.js';
 import { unifiedExecManager } from './manager.js';
 import type { BackgroundExecState, OutputPublication } from './unified-exec.js';
 import { truncateText } from './truncate.js';
@@ -46,6 +49,9 @@ const NOTICES_PER_KIND = 3;
 /** Owners, keyed by the process id `exec_command` handed back as `session_id`. */
 const owners = new Map<number, string | null>();
 const REQUEST_PRINCIPAL_PREFIX = 'request:';
+const PROVIDER_PRINCIPAL_PREFIX = 'provider:';
+const PROVIDER_SESSION_KEY = /^[0-9a-f]{64}$/;
+const SESSION_PRINCIPAL = /^[0-9a-z-]{8,64}$/i;
 
 /** When each owned session was last started or polled, keyed the same way. */
 const attendedAt = new Map<number, number>();
@@ -74,42 +80,79 @@ function requestPrincipal(requestId: string): string {
   return `${REQUEST_PRINCIPAL_PREFIX}${requestId}`;
 }
 
+function providerPrincipal(providerSessionKey: string): string {
+  return `${PROVIDER_PRINCIPAL_PREFIX}${providerSessionKey}`;
+}
+
 function requestIdOfPrincipal(principal: string | null | undefined): string | null {
   return principal?.startsWith(REQUEST_PRINCIPAL_PREFIX)
     ? principal.slice(REQUEST_PRINCIPAL_PREFIX.length) || null
     : null;
 }
 
+function providerKeyOfPrincipal(principal: string | null | undefined): string | null {
+  if (!principal?.startsWith(PROVIDER_PRINCIPAL_PREFIX)) return null;
+  const key = principal.slice(PROVIDER_PRINCIPAL_PREFIX.length);
+  return PROVIDER_SESSION_KEY.test(key) ? key : null;
+}
+
+/** Only local session ids may cross the runtime-GC/session-store boundary. */
+function validSessionPrincipal(value: string | null | undefined): value is string {
+  return typeof value === 'string' && SESSION_PRINCIPAL.test(value);
+}
+
+/**
+ * Resolve temporary custody only from the exact evidence that created it.
+ *
+ * Request ids are promoted by their own native correlation. Provider principals are promoted
+ * only when the provider-session registry has a non-conflicting native anchor. An unbound
+ * provider key remains an opaque principal; it is never passed to getSession as a session id.
+ */
 function sessionOfPrincipal(principal: string | null | undefined): string | null {
   if (!principal) return null;
   const requestId = requestIdOfPrincipal(principal);
-  return requestId ? requestCorrelation(requestId)?.sessionId ?? null : principal;
+  if (requestId) {
+    const sessionId = requestCorrelation(requestId)?.sessionId ?? null;
+    return validSessionPrincipal(sessionId) ? sessionId : null;
+  }
+  const providerKey = providerKeyOfPrincipal(principal);
+  if (providerKey) {
+    const sessionId = providerSessionOwner(providerKey)?.sessionId ?? null;
+    return validSessionPrincipal(sessionId) ? sessionId : null;
+  }
+  return validSessionPrincipal(principal) ? principal : null;
 }
 
 function canonicalPrincipal(principal: string | null): string | null {
-  const requestId = requestIdOfPrincipal(principal);
-  return requestId ? requestCorrelation(requestId)?.sessionId ?? principal : principal;
+  return sessionOfPrincipal(principal) ?? principal;
 }
 
 function samePrincipal(left: string | null | undefined, right: string | null | undefined): boolean {
   if (!left || !right) return left === right;
-  if (left === right) return true;
+  if (left === right) {
+    if (left.startsWith(PROVIDER_PRINCIPAL_PREFIX)) {
+      const providerKey = providerKeyOfPrincipal(left);
+      return Boolean(providerKey && !providerSessionConflicting(providerKey));
+    }
+    if (left.startsWith(REQUEST_PRINCIPAL_PREFIX)) return Boolean(requestIdOfPrincipal(left));
+    return validSessionPrincipal(left);
+  }
   const leftSession = sessionOfPrincipal(left);
   const rightSession = sessionOfPrincipal(right);
   return Boolean(leftSession && rightSession && leftSession === rightSession);
 }
 
 /**
- * A process may start before ChatGPT's page model publishes the exact request-id owner.
- * Promote that temporary request principal as soon as the deterministic correlation arrives.
- * Besides making custody durable, the publication wakes the renderer so a row that was hidden
- * while ownership was unresolved appears without waiting for another process lifecycle event.
+ * Promote temporary request/provider custody as soon as exact native correlation arrives.
+ * Provider keys are opaque principals while no page proof exists; once the key is anchored to
+ * this exact local session, every process owned by it becomes durable session custody.
+ * The publication wakes the renderer without waiting for another process lifecycle event.
  */
 function reconcileExecRequestOwner(owner: RequestCorrelation): void {
-  const temporary = requestPrincipal(owner.requestId);
+  if (!validSessionPrincipal(owner.sessionId)) return;
   let changed = false;
   for (const [processId, principal] of owners) {
-    if (principal !== temporary) continue;
+    if (principal === owner.sessionId || sessionOfPrincipal(principal) !== owner.sessionId) continue;
     owners.set(processId, owner.sessionId);
     changed = true;
   }
@@ -117,19 +160,25 @@ function reconcileExecRequestOwner(owner: RequestCorrelation): void {
 }
 
 /**
- * A request id temporarily owns ordinary terminal state until exact session proof arrives.
+ * Stable terminal custody for the current MCP caller.
  *
- * This is custody, not admission: whether an unattributed call may run at all is decided before
- * the handler. Recording the request also when unattributed calls are blocked keeps the process
- * reachable for its own chat once proof lands (live 2026-10-12: a first exec_command that beat its
- * proof by a second was stored with no owner, and the same chat's write_stdin was refused).
+ * A proven local session is authoritative. Before page proof exists, the validated provider key
+ * keeps successive requests from the same provider session together; if it is unavailable or
+ * conflicting, custody falls back to this exact request id. These principals never become
+ * transcript/conversation ids, and native proof promotes them only to its proven local session.
  */
 export function executionPrincipal(
   requestId: string | null | undefined,
-  sessionId: string | null | undefined
+  sessionId: string | null | undefined,
+  providerSessionKey?: string | null
 ): string | null {
   const exact = provenSession(requestId ?? null, sessionId ?? null);
   if (exact) return exact;
+  if (providerSessionKey && PROVIDER_SESSION_KEY.test(providerSessionKey) &&
+      !providerSessionConflicting(providerSessionKey)) {
+    const anchored = providerSessionOwner(providerSessionKey)?.sessionId;
+    return validSessionPrincipal(anchored) ? anchored : providerPrincipal(providerSessionKey);
+  }
   return requestId ? requestPrincipal(requestId) : null;
 }
 
@@ -190,9 +239,17 @@ export function forgetExecOwner(processId: number | null): void {
   if (hadOwner) publishBackgroundExecChange();
 }
 
-/** The exact session or temporary request principal that opened this process. */
+/** The exact session, provider or request principal that opened this process. */
 export function execOwner(processId: number): string | null {
   return owners.get(processId) ?? null;
+}
+
+/**
+ * A durable local session owner suitable for session-store and runtime-GC operations.
+ * Unresolved request/provider principals return null until exact native proof promotes them.
+ */
+export function execSessionOwner(processId: number): string | null {
+  return sessionOfPrincipal(owners.get(processId) ?? null);
 }
 
 /** One caller-scoped projection used by reminders, admission and runtime status. */
@@ -304,10 +361,10 @@ export async function offerBackgroundExecOutput(
 /**
  * Whether `principal` may write to `processId`.
  *
- * Proven sessions require the same proven caller. Request principals upgrade lazily when exact
- * correlation arrives. Until then, only the request that opened a process can continue it;
- * knowing a small numeric process id is never ownership proof. Legacy anonymous custody remains
- * separate, and a process with no registry entry is refused.
+ * Proven sessions require the same proven caller. Provider principals allow the same
+ * validated provider session to continue across request ids while no page proof exists; request
+ * principals remain scoped to one request. Exact native correlation promotes either temporary
+ * principal to its durable local session. A numeric process id is never ownership proof.
  */
 export function execOwnershipFailure(processId: number, principal: string | null):
   'unavailable' | 'anonymous' | 'unidentified' | 'different-owner' | null {

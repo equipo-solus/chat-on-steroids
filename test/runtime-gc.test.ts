@@ -94,6 +94,7 @@ function fixture(): {
     enabled: () => enabled,
     listProcesses: () => alive ? [runtime()] : [],
     execOwner: () => owner,
+    execSessionOwner: () => owner && !owner.startsWith('request:') && !owner.startsWith('provider:') ? owner : null,
     getSession: async (sessionId) => sessionId === SESSION_ID
       ? { id: SESSION_ID, conversationId: CONVERSATION_ID }
       : null,
@@ -179,6 +180,58 @@ describe('sleeping worker runtime GC', () => {
 
     expect(fake.terminateProcess).not.toHaveBeenCalled();
     expect(summary.unowned).toBe(1);
+  });
+
+  it.each(['request:wfr_gc_unproven', `provider:${'a'.repeat(64)}`])(
+    'does not send temporary owner %s to the session store',
+    async (owner) => {
+      const fake = fixture();
+      fake.setOwner(owner);
+      const getSession = vi.spyOn(fake.deps, 'getSession');
+
+      const summary = await sweepAgentRuntimeGc(NOW, fake.deps);
+
+      expect(getSession).not.toHaveBeenCalled();
+      expect(fake.terminateProcess).not.toHaveBeenCalled();
+      expect(summary).toMatchObject({ checked: 1, unowned: 1, failed: 0 });
+    }
+  );
+
+  it('continues after one invalid session lookup instead of aborting the whole sweep', async () => {
+    const first = runtime(301);
+    const second = runtime(302);
+    const owners = new Map<number, string>([[301, 'bad-session'], [302, SESSION_ID]]);
+    const alive = new Set([301, 302]);
+    const terminated: number[] = [];
+    const deps: AgentRuntimeGcDependencies = {
+      enabled: () => true,
+      listProcesses: () => [first, second].filter((process) => alive.has(process.processId)),
+      execOwner: (processId) => owners.get(processId) ?? null,
+      execSessionOwner: (processId) => owners.get(processId) ?? null,
+      getSession: async (sessionId) => {
+        if (sessionId === 'bad-session') throw new Error('Invalid session id');
+        return { id: SESSION_ID, conversationId: CONVERSATION_ID };
+      },
+      agentInfo: () => workerInfo(),
+      runningToolCalls: () => 0,
+      backgroundState: () => ({ running: [...alive], exitedUnread: [] }),
+      forgetExecOwner: (processId) => { owners.delete(processId); },
+      noteExecOwner: (processId, sessionId) => {
+        if (processId !== null && sessionId !== null && alive.has(processId)) owners.set(processId, sessionId);
+      },
+      terminateProcess: async (processId) => {
+        alive.delete(processId);
+        terminated.push(processId);
+        return true;
+      },
+      recordNote: async () => undefined,
+      logInfo: () => undefined
+    };
+
+    const summary = await sweepAgentRuntimeGc(NOW, deps);
+
+    expect(terminated).toEqual([302]);
+    expect(summary).toMatchObject({ checked: 2, failed: 1, eligible: 1, terminated: 1 });
   });
 
   it.each<AgentState>(['active', 'detached', 'waking', 'invited', 'failed', 'finished'])(
@@ -313,6 +366,7 @@ describe('sleeping worker runtime GC', () => {
       enabled: () => true,
       listProcesses: () => [first, second].filter((process) => alive.has(process.processId)),
       execOwner: (processId) => owners.get(processId) ?? null,
+      execSessionOwner: (processId) => owners.get(processId) ?? null,
       getSession: async () => ({ id: SESSION_ID, conversationId: CONVERSATION_ID }),
       agentInfo: () => workerInfo(state),
       runningToolCalls: () => 0,
